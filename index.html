@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dibujo en el Aire Musical</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            background-color: #1a1a1a;
+            color: #e0e0e0;
+        }
+        .container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        canvas {
+            display: block;
+        }
+        #video-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 1;
+            transform: scaleX(-1); /* Reflejar la cámara */
+        }
+        #video-feed {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            visibility: hidden; /* Ocultar el video feed, solo ver el canvas */
+        }
+        #canvas-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 2;
+        }
+        #overlay {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 3;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 10px 20px;
+            border-radius: 10px;
+            font-size: 1rem;
+            text-align: center;
+        }
+        .loader {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            border: 5px solid #f3f3f3;
+            border-radius: 50%;
+            border-top: 5px solid #3498db;
+            width: 50px;
+            height: 50px;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            0% { transform: translate(-50%, -50%) rotate(0deg); }
+            100% { transform: translate(-50%, -50%) rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white flex items-center justify-center">
+
+    <div class="container">
+        <div id="video-container">
+            <video id="video-feed" playsinline></video>
+        </div>
+        <div id="canvas-container">
+            <canvas id="canvas-main"></canvas>
+        </div>
+        <div id="overlay" class="rounded-xl shadow-lg">
+            <p id="message">Cargando modelos de MediaPipe...</p>
+        </div>
+        <div id="loader" class="loader"></div>
+    </div>
+
+    <!-- Bibliotecas externas -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+
+    <script>
+        // Declaración de variables globales
+        let video, canvas, context, hands, camera, scene, renderer, lines = [], synth, isDrawing = false;
+        let lastHandPosition = new THREE.Vector3();
+        let lastPlayedNote = '';
+        let lastPinchState = false;
+
+        // Configuración de audio
+        const notes = ["C3", "D3", "E3", "F3", "G3", "A3", "B3", "C4", "D4", "E4", "F4", "G4", "A4", "B4"];
+        const scales = Tone.Scale.get("C major");
+
+        // Función para mapear un valor a un rango diferente
+        function mapRange(value, inMin, inMax, outMin, outMax) {
+            return (value - inMin) * (outMax - outMin) / (inMax - inMin) + outMin;
+        }
+
+        function initAudio() {
+            // Inicializar el sintetizador una vez que el usuario interactúe con la página
+            document.body.addEventListener('click', () => {
+                if (Tone.context.state !== 'running') {
+                    Tone.start();
+                }
+            }, { once: true });
+
+            synth = new Tone.PolySynth(Tone.Synth, {
+                oscillator: {
+                    type: "sine"
+                },
+                envelope: {
+                    attack: 0.05,
+                    decay: 0.1,
+                    sustain: 0.3,
+                    release: 0.5
+                }
+            }).toDestination();
+        }
+
+        // --- Configuración de Three.js ---
+        function initThree() {
+            // Contenedor para el canvas de Three.js
+            const canvasContainer = document.getElementById('canvas-container');
+
+            // Crear la escena
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a1a);
+
+            // Crear la cámara
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 200;
+
+            // Crear el renderizador
+            renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('canvas-main'), alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+
+            // Luz ambiental para iluminar toda la escena
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+            scene.add(ambientLight);
+
+            // Luz direccional para sombras
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.5);
+            directionalLight.position.set(0, 1, 1);
+            scene.add(directionalLight);
+        }
+
+        // --- Inicialización de la aplicación ---
+        async function init() {
+            // Elementos del DOM
+            const videoFeed = document.getElementById('video-feed');
+            const overlay = document.getElementById('overlay');
+            const loader = document.getElementById('loader');
+
+            // Inicializar MediaPipe Hands
+            hands = new Hands({
+                locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+                }
+            });
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            hands.onResults(onResults);
+
+            // Obtener acceso a la cámara
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                videoFeed.srcObject = stream;
+                videoFeed.onloadeddata = () => {
+                    videoFeed.play();
+                    overlay.style.backgroundColor = 'rgba(0, 0, 0, 0.7)';
+                    overlay.innerHTML = '<p>Mueve tu mano. Une el pulgar y el índice para empezar a dibujar.</p>';
+                    loader.style.display = 'none'; // Ocultar el loader
+                    startMediapipe();
+                };
+            } catch (err) {
+                console.error("Error al acceder a la cámara:", err);
+                overlay.innerHTML = `<p class="text-red-500">Error: No se pudo acceder a la cámara. Asegúrate de que los permisos están activados.</p>`;
+                loader.style.display = 'none'; // Ocultar el loader
+            }
+
+            // Inicializar Three.js y Audio
+            initThree();
+            initAudio();
+
+            // Evento para redimensionar la ventana
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- Bucle principal de MediaPipe ---
+        async function startMediapipe() {
+            const videoFeed = document.getElementById('video-feed');
+            await hands.send({ image: videoFeed });
+            requestAnimationFrame(() => startMediapipe());
+        }
+
+        // --- Función de resultados de MediaPipe ---
+        function onResults(results) {
+            // Actualizar la escena de Three.js con la mano
+            renderer.render(scene, camera);
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                const indexFingerTip = landmarks[8];
+                const thumbTip = landmarks[4];
+
+                // Verificar el gesto de pinza (distancia entre el pulgar y el índice)
+                const distance = Math.sqrt(
+                    Math.pow(indexFingerTip.x - thumbTip.x, 2) +
+                    Math.pow(indexFingerTip.y - thumbTip.y, 2) +
+                    Math.pow(indexFingerTip.z - thumbTip.z, 2)
+                );
+
+                const pinchThreshold = 0.05; // Ajustar este valor según la sensibilidad deseada
+                const isPinched = distance < pinchThreshold;
+
+                if (isPinched && !isDrawing) {
+                    // El gesto de pinza se acaba de activar, empezar a dibujar
+                    isDrawing = true;
+                    // Crear una nueva línea
+                    const geometry = new THREE.BufferGeometry();
+                    const material = new THREE.LineBasicMaterial({ color: 0xffffff, linewidth: 2 });
+                    const line = new THREE.Line(geometry, material);
+                    line.points = [];
+                    lines.push(line);
+                    scene.add(line);
+                } else if (!isPinched && isDrawing) {
+                    // El gesto de pinza se acaba de desactivar, dejar de dibujar
+                    isDrawing = false;
+                    // Detener el sonido
+                    if (lastPlayedNote) {
+                        synth.triggerRelease(lastPlayedNote);
+                        lastPlayedNote = '';
+                    }
+                }
+
+                if (isDrawing) {
+                    const latestLine = lines[lines.length - 1];
+                    const point = convertTo3D(indexFingerTip);
+                    latestLine.points.push(point);
+
+                    // Actualizar la geometría de la línea
+                    const positions = [];
+                    for (const p of latestLine.points) {
+                        positions.push(p.x, p.y, p.z);
+                    }
+                    latestLine.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+                    latestLine.geometry.setDrawRange(0, positions.length / 3);
+                    latestLine.geometry.attributes.position.needsUpdate = true;
+
+                    // Retroalimentación sonora
+                    // Mapear la posición Y a una nota musical
+                    const noteIndex = Math.floor(mapRange(indexFingerTip.y, 0, 1, 0, scales.length));
+                    const note = scales[noteIndex] + "4"; // Usar octava 4
+                    if (note !== lastPlayedNote) {
+                        if (lastPlayedNote) {
+                            synth.triggerRelease(lastPlayedNote);
+                        }
+                        synth.triggerAttack(note);
+                        lastPlayedNote = note;
+                    }
+
+                    // Retroalimentación visual
+                    const hue = mapRange(indexFingerTip.x, 0, 1, 0, 1);
+                    const color = new THREE.Color();
+                    color.setHSL(hue, 1.0, 0.5);
+                    latestLine.material.color = color;
+                }
+            } else {
+                // No se detectó ninguna mano
+                if (isDrawing) {
+                    isDrawing = false;
+                    // Detener el sonido si la mano desaparece
+                    if (lastPlayedNote) {
+                        synth.triggerRelease(lastPlayedNote);
+                        lastPlayedNote = '';
+                    }
+                }
+            }
+        }
+
+        // --- Convertir coordenadas de MediaPipe a Three.js ---
+        function convertTo3D(landmark) {
+            // Convertir coordenadas normalizadas (0 a 1) a coordenadas de la escena
+            // Invertir X para que coincida con el reflejo de la cámara
+            const x = mapRange(1 - landmark.x, 0, 1, -window.innerWidth / 2, window.innerWidth / 2) * 0.5;
+            const y = mapRange(1 - landmark.y, 0, 1, -window.innerHeight / 2, window.innerHeight / 2) * 0.5;
+            const z = mapRange(landmark.z, 0, 1, -100, 100);
+            return new THREE.Vector3(x, y, z);
+        }
+
+        // Iniciar la aplicación cuando la ventana esté completamente cargada
+        window.onload = init;
+    </script>
+</body>
+</html>
